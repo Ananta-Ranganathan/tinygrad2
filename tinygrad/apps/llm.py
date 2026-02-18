@@ -1,12 +1,13 @@
 from __future__ import annotations
-import sys, argparse, typing, re, unicodedata, json, uuid, time, functools
+import sys, argparse, typing, re, unicodedata, json, uuid, time, functools, os
+from types import SimpleNamespace
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv
 from tinygrad.helpers import partition, DEBUG, Timing, GlobalCounters, stderr_log, colored
 from tinygrad.viz.serve import TCPServerWithReuse, HTTPRequestHandler
 
 class SimpleTokenizer:
   def __init__(self, normal_tokens:dict[str, int], special_tokens:dict[str, int], preset:str="llama3"):
-    if preset not in ("llama3","llama-v3","llama-bpe","qwen2","olmo"): raise ValueError(f"Invalid tokenizer preset '{preset}'")
+    if preset not in ("llama3","llama-v3","llama-bpe","qwen2","olmo","glm4"): raise ValueError(f"Invalid tokenizer preset '{preset}'")
     # https://github.com/openai/gpt-2/blob/9b63575ef42771a015060c964af2c3da4cf7c8ab/src/encoder.py#L9
     bs = [*range(33, 127), *range(161, 173), *range(174, 256)]  # bytes that map to themselves
     self._byte_decoder = {chr(b): b for b in bs} | {chr(256+i): b for i,b in enumerate(b for b in range(256) if b not in bs)}
@@ -53,10 +54,11 @@ class SimpleTokenizer:
 
   def decode(self, ids:list[int]) -> str: return b''.join(self._tok2bytes[tid] for tid in ids).decode(errors='replace')
   def role(self, role:str):
-    if self.preset == 'olmo': return self.encode("<|" + role + "|>\n")  # OLMoE Instruct format
+    if self.preset in ('olmo', 'glm4'): return self.encode("<|" + role + "|>\n")  # OLMoE/GLM Instruct format
     if self.preset == 'qwen2': return self.encode("<|im_start|>" + role + "\n")
     return self.encode("<|start_header_id|>" + role + "<|end_header_id|>\n\n")
   def end_turn(self, eos_id:int):
+    if self.preset == 'glm4': return []
     if self.preset == 'olmo': return self.encode("\n")
     if self.preset == 'qwen2': return [eos_id] + self.encode("\n")
     return [eos_id]
@@ -67,6 +69,49 @@ def precompute_freqs_cis(dim: int, end: int, theta: float = 10000.0) -> Tensor:
   freqs = Tensor.arange(end).unsqueeze(dim=1) * freqs.unsqueeze(dim=0)
   return freqs.cos().cat(freqs.sin(), dim=-1).contiguous()
 
+class TensorDumper:
+  def __init__(self):
+    self.dir = os.getenv("TINYGRAD_DUMP_TENSORS_DIR", "")
+    self.enabled = len(self.dir) > 0
+    self.max_tensors = int(os.getenv("TINYGRAD_DUMP_TENSORS_MAX_TENSORS", "0"))
+    self.max_bytes = int(os.getenv("TINYGRAD_DUMP_TENSORS_MAX_BYTES", "0"))
+    self.call_id = -1
+    self.dumped = 0
+    if self.enabled:
+      os.makedirs(self.dir, exist_ok=True)
+      self.manifest = open(os.path.join(self.dir, "manifest.tsv"), "a", encoding="utf-8")
+
+  @staticmethod
+  def _sanitize(name:str) -> str: return re.sub(r"[^0-9A-Za-z_.-]", "_", name)
+
+  def begin(self, phase:str, start_pos:int|UOp, tokens_shape:tuple[int, ...]):
+    if not self.enabled: return
+    self.call_id += 1
+    self.dumped = 0
+    self.phase = phase
+    self.start_pos = str(start_pos)
+    self.tokens_shape = str(tokens_shape)
+
+  def dump(self, name:str, t:Tensor):
+    if not self.enabled: return
+    if self.max_tensors > 0 and self.dumped >= self.max_tensors: return
+    try: arr = t.numpy()
+    except Exception: arr = t.float().numpy()
+    if self.max_bytes > 0 and arr.nbytes > self.max_bytes: return
+    fname = f"dump_{self.call_id}_{self.dumped}_{self._sanitize(name)}.npy"
+    fpath = os.path.join(self.dir, fname)
+    import numpy as np
+    np.save(fpath, arr)
+    self.manifest.write(f"{self.call_id}\t{self.phase}\t{self.start_pos}\t{self.tokens_shape}\t{name}\t{arr.dtype}\t{arr.shape}\t{arr.nbytes}\t{fname}\n")
+    self.manifest.flush()
+    self.dumped += 1
+
+_tensor_dumper: TensorDumper|None = None
+def get_tensor_dumper() -> TensorDumper:
+  global _tensor_dumper
+  if _tensor_dumper is None: _tensor_dumper = TensorDumper()
+  return _tensor_dumper
+
 class ExpertWeights:
   """Like nn.Linear but with num_experts dimension. Weight shape: (num_experts, out_features, in_features)."""
   def __init__(self, num_experts:int, in_features:int, out_features:int):
@@ -75,11 +120,128 @@ class ExpertWeights:
     # sel: (B, T, k), x: (B, T, 1, in) or (B, T, k, in) -> output: (B, T, k, out)
     return (x.unsqueeze(-2) @ self.weight[sel].transpose(-1, -2)).squeeze(-2)
 
-def apply_rope(x:Tensor, freqs_cis:Tensor) -> Tensor:
+def apply_rope(x:Tensor, freqs_cis:Tensor, interleaved:bool=False) -> Tensor:
   assert x.shape[-1] % 2 == 0
   cos, sin = freqs_cis.reshape(1, 1, x.shape[2], -1).chunk(2, dim=-1)
+  if interleaved:
+    x1, x2 = x[..., 0::2], x[..., 1::2]
+    return (x1 * cos - x2 * sin).unsqueeze(-1).cat((x2 * cos + x1 * sin).unsqueeze(-1), dim=-1).flatten(-2)
   x1, x2 = x.chunk(2, dim=-1)
   return (x1 * cos - x2 * sin).cat(x2 * cos + x1 * sin, dim=-1)
+
+class MLATransformerBlock:
+  def __init__(self, dim:int, hidden_dim:int, n_heads:int, norm_eps:float, max_context:int, rope_theta:float,
+               q_lora_rank:int, kv_lora_rank:int, qk_nope_head_dim:int, qk_rope_head_dim:int, v_head_dim:int,
+               num_experts:int=0, num_experts_per_tok:int=0, 
+               n_shared_experts:int=0, moe_hidden_dim:int=0, expert_weights_norm:bool=False, expert_weights_scale:float=1.0):
+    self.n_heads = n_heads
+    self.qk_nope_head_dim, self.qk_rope_head_dim = qk_nope_head_dim, qk_rope_head_dim
+    self.q_head_dim, self.kv_lora_rank, self.max_context = qk_nope_head_dim + qk_rope_head_dim, kv_lora_rank, max_context
+    self.attn_scale, self.rope_theta = self.q_head_dim ** -0.5, rope_theta
+
+    # --- MLA attention projections ---
+    self.attn_norm = nn.RMSNorm(dim, norm_eps)
+    self.attn_q_a = nn.Linear(dim, q_lora_rank, bias=False)
+    self.attn_q_a_norm = nn.RMSNorm(q_lora_rank, norm_eps)
+    self.attn_q_b = nn.Linear(q_lora_rank, n_heads * self.q_head_dim, bias=False)
+    self.attn_kv_a_mqa = nn.Linear(dim, kv_lora_rank + qk_rope_head_dim, bias=False)
+    self.attn_kv_a_norm = nn.RMSNorm(kv_lora_rank, norm_eps)
+    self.attn_k_b = SimpleNamespace(weight=Tensor.empty(n_heads, kv_lora_rank, qk_nope_head_dim))
+    self.attn_v_b = SimpleNamespace(weight=Tensor.empty(n_heads, v_head_dim, kv_lora_rank))
+    self.attn_output = nn.Linear(n_heads * v_head_dim, dim, bias=False)
+
+    # --- feed-forward (MoE or dense) ---
+    self.ffn_norm = nn.RMSNorm(dim, norm_eps)
+    if num_experts > 0:
+      self.num_experts_per_tok = num_experts_per_tok
+      self.expert_weights_norm = expert_weights_norm
+      self.expert_weights_scale = expert_weights_scale
+      self.ffn_gate_inp = nn.Linear(dim, num_experts, bias=False)
+      self.exp_probs_b = SimpleNamespace(bias=Tensor.empty(num_experts))
+      self.ffn_gate_exps = ExpertWeights(num_experts, dim, moe_hidden_dim or hidden_dim)
+      self.ffn_up_exps = ExpertWeights(num_experts, dim, moe_hidden_dim or hidden_dim)
+      self.ffn_down_exps = ExpertWeights(num_experts, moe_hidden_dim or hidden_dim, dim)
+      if n_shared_experts > 0:
+        shexp_hidden = n_shared_experts * moe_hidden_dim
+        self.ffn_gate_shexp = nn.Linear(dim, shexp_hidden, bias=False)
+        self.ffn_up_shexp = nn.Linear(dim, shexp_hidden, bias=False)
+        self.ffn_down_shexp = nn.Linear(shexp_hidden, dim, bias=False)
+    else:
+      self.ffn_gate = nn.Linear(dim, hidden_dim, bias=False)
+      self.ffn_up   = nn.Linear(dim, hidden_dim, bias=False)
+      self.ffn_down = nn.Linear(hidden_dim, dim, bias=False)
+
+  def _attention(self, x:Tensor, start_pos:int|UOp) -> Tensor:
+    td = get_tensor_dumper()
+    pfx = f"blk.{self.layer_id}." if hasattr(self, "layer_id") else ""
+    h = self.attn_norm(x)
+    td.dump(pfx+"attn_norm", h)
+    B, T = h.shape[:2]
+    q = self.attn_q_b(self.attn_q_a_norm(self.attn_q_a(h)))
+    td.dump(pfx+"q", q)
+    kv_out = self.attn_kv_a_mqa(h)
+    td.dump(pfx+"kv_cmpr_pe", kv_out)
+    q = q.reshape(B, T, self.n_heads, self.q_head_dim).transpose(1, 2)
+    q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+    td.dump(pfx+"q_nope", q_nope)
+    td.dump(pfx+"q_pe", q_pe)
+    compressed_kv, k_pe = kv_out.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+    td.dump(pfx+"kv_cmpr", compressed_kv)
+    td.dump(pfx+"k_pe", k_pe)
+    freqs_cis = precompute_freqs_cis(self.qk_rope_head_dim, self.max_context, self.rope_theta)[start_pos:start_pos+T].half()
+    q_pe = apply_rope(q_pe, freqs_cis, interleaved=True)
+    k_pe = apply_rope(k_pe.reshape(B, T, 1, self.qk_rope_head_dim).transpose(1, 2), freqs_cis, interleaved=True)
+    td.dump(pfx+"q_pe_rope", q_pe)
+    td.dump(pfx+"k_pe_rope", k_pe)
+    # Make head alignment explicit: q_nope [B,H,T,D] x wk_b^T [1,H,1,D,R] -> [B,H,T,R]
+    wk_b_t = self.attn_k_b.weight.transpose(-1, -2).unsqueeze(0).unsqueeze(2)
+    q_nope_absorbed = (q_nope.unsqueeze(-2) @ wk_b_t).squeeze(-2)
+    td.dump(pfx+"q_nope_absorbed", q_nope_absorbed)
+    q = q_nope_absorbed.cat(q_pe, dim=-1)
+    td.dump(pfx+"Qcur", q)
+    kv_normed = self.attn_kv_a_norm(compressed_kv).unsqueeze(1)
+    td.dump(pfx+"kv_cmpr_norm", kv_normed)
+    k_new = kv_normed.cat(k_pe, dim=-1)
+    td.dump(pfx+"Kcur", k_new)
+    if not hasattr(self, "cache_k") or start_pos == 0:
+      self.cache_k = Tensor.empty((B, 1, self.max_context, self.kv_lora_rank + self.qk_rope_head_dim), dtype=kv_normed.dtype, device=kv_normed.device)
+    self.cache_k[:, :, start_pos:start_pos+T, :].assign(k_new).realize()
+    k = self.cache_k[:, :, 0:start_pos+T, :]
+    qk = q.matmul(k.transpose(-2, -1)) * self.attn_scale
+    mask = Tensor.full((1, 1, T, start_pos+T), float("-inf"), dtype=x.dtype, device=x.device).triu(int(start_pos)+1) if T > 1 else None
+    if mask is not None: qk = qk + mask
+    attn_val = (qk.softmax(-1).matmul(k[:, :, :, :self.kv_lora_rank]) @ self.attn_v_b.weight.transpose(-1, -2)).transpose(1, 2).reshape(B, T, -1)
+    out = x + self.attn_output(attn_val)
+    td.dump(pfx+"attn_out", out)
+    return out
+
+  def _feed_forward(self, h:Tensor) -> Tensor:
+    td = get_tensor_dumper()
+    pfx = f"blk.{self.layer_id}." if hasattr(self, "layer_id") else ""
+    h_norm = self.ffn_norm(h)
+    td.dump(pfx+"ffn_norm", h_norm)
+    if hasattr(self, 'ffn_gate_exps'):
+      gate_scores = (h_norm.float() @ self.ffn_gate_inp.weight.float().T).sigmoid()
+      _, sel = (gate_scores + self.exp_probs_b.bias).topk(self.num_experts_per_tok)
+      probs = gate_scores.gather(-1, sel)
+      if self.expert_weights_norm: probs = probs / probs.sum(axis=-1, keepdim=True).maximum(2**-14)
+      x_exp = h_norm.unsqueeze(2)
+      gated = self.ffn_gate_exps(sel, x_exp).silu() * self.ffn_up_exps(sel, x_exp)
+      down = self.ffn_down_exps(sel, gated * probs.unsqueeze(-1).cast(gated.dtype))
+      out = down.sum(axis=2) * self.expert_weights_scale
+      if hasattr(self, 'ffn_gate_shexp'): out = out + self.ffn_down_shexp(self.ffn_gate_shexp(h_norm).silu() * self.ffn_up_shexp(h_norm))
+      td.dump(pfx+"ffn_out", out)
+      ret = h + out.cast(h.dtype)
+      td.dump(pfx+"l_out", ret)
+      return ret
+    gated = self.ffn_gate(h_norm).silu() * self.ffn_up(h_norm)
+    ffn_out = self.ffn_down(gated)
+    td.dump(pfx+"ffn_out", ffn_out)
+    out = h + ffn_out
+    td.dump(pfx+"l_out", out)
+    return out
+
+  def __call__(self, x:Tensor, start_pos:int|UOp) -> Tensor: return self._feed_forward(self._attention(x, start_pos)).contiguous()
 
 class TransformerBlock:
   def __init__(self, dim:int, hidden_dim:int, n_heads:int, n_kv_heads:int, norm_eps:float, head_dim:int, rope_theta:float,
@@ -160,9 +322,23 @@ class TransformerBlock:
 
 class Transformer:
   def __init__(self, *, num_blocks, dim, hidden_dim, n_heads, n_kv_heads, norm_eps, vocab_size, head_dim:int, rope_theta:float,
-               max_context:int=0, qk_norm:int=0, num_experts:int=0, num_experts_per_tok:int=0):
-    self.blk = [TransformerBlock(dim, hidden_dim, n_heads, n_kv_heads, norm_eps, head_dim, rope_theta, max_context, qk_norm,
-                                 num_experts, num_experts_per_tok) for _ in range(num_blocks)]
+               max_context:int=0, qk_norm:int=0, num_experts:int=0, num_experts_per_tok:int=0,
+               leading_dense_blocks:int=0, 
+               kv_lora_rank:int=0, q_lora_rank:int=0, qk_nope_head_dim:int=0, qk_rope_head_dim:int=0, v_head_dim:int=0,
+               n_shared_experts:int=0, moe_hidden_dim:int=0, expert_weights_norm:bool=False, expert_weights_scale:float=1.0):
+    self.blk: list[MLATransformerBlock]|list[TransformerBlock]
+    if kv_lora_rank > 0:
+      self.blk = [MLATransformerBlock(dim, hidden_dim, n_heads, norm_eps, max_context, rope_theta,
+                                       q_lora_rank, kv_lora_rank, qk_nope_head_dim, qk_rope_head_dim, v_head_dim,
+                                       num_experts=0 if i < leading_dense_blocks else num_experts,
+                                       num_experts_per_tok=num_experts_per_tok,
+                                       n_shared_experts=n_shared_experts, moe_hidden_dim=moe_hidden_dim,
+                                       expert_weights_norm=expert_weights_norm, expert_weights_scale=expert_weights_scale)
+                   for i in range(num_blocks)]
+    else:
+      self.blk = [TransformerBlock(dim, hidden_dim, n_heads, n_kv_heads, norm_eps, head_dim, rope_theta, max_context, qk_norm,
+                                   num_experts, num_experts_per_tok) for _ in range(num_blocks)]
+    for i, b in enumerate(self.blk): setattr(b, "layer_id", i)
     self.token_embd  = nn.Embedding(vocab_size, dim)
     self.output_norm = nn.RMSNorm(dim, norm_eps)
     self.output = nn.Linear(dim, vocab_size, bias=False)
@@ -171,10 +347,17 @@ class Transformer:
     self.forward_jit = TinyJit(self.forward)
 
   def forward(self, tokens:Tensor, start_pos:int|UOp) -> Tensor:
+    td = get_tensor_dumper()
+    td.begin("forward", start_pos, tokens.shape)
     x = self.token_embd(tokens)                           # (B, T, D)
+    td.dump("emb", x)
     for block in self.blk: x = block(x, start_pos)
     # TODO: add temperature
-    return self.output(self.output_norm(x))[:, -1, :].softmax(-1, dtype="float").argmax(-1, keepdim=True)
+    x_norm = self.output_norm(x)
+    td.dump("result_norm", x_norm)
+    logits = self.output(x_norm)
+    td.dump("result_output", logits)
+    return logits[:, -1, :].softmax(-1, dtype="float").argmax(-1, keepdim=True)
 
   def __call__(self, tokens:Tensor, start_pos:int|UOp=0) -> Tensor:
     return (self.forward_jit if getenv("JIT", 1) and tokens.shape[1] == 1 and isinstance(start_pos, UOp) else self.forward)(tokens, start_pos)
@@ -182,7 +365,7 @@ class Transformer:
   @staticmethod
   def from_gguf(gguf:Tensor, max_context:int|None=None, realize=True) -> tuple[Transformer, dict]:
     # TODO: remove the need for copy to default device
-    kv, state_dict = nn.state.gguf_load(gguf.to(None))
+    kv, state_dict = nn.state.gguf_load(gguf.to(None)) 
 
     # all state items should be float16, not float32
     state_dict = {k:v.cast('float16') if getenv("HALF", 1) else v for k,v in state_dict.items()}
@@ -201,13 +384,23 @@ class Transformer:
         if 'attn_k.weight' in name: state_dict[name] = state_dict[name].rearrange("(n h two) d -> (n two h) d", n=n_kv_heads, two=2)
 
     model = Transformer(num_blocks=kv[f'{arch}.block_count'], dim=kv[f'{arch}.embedding_length'],
-                        hidden_dim=kv.get(f'{arch}.expert_feed_forward_length', kv[f'{arch}.feed_forward_length']),
+                        hidden_dim=kv[f'{arch}.feed_forward_length'] if kv.get(f'{arch}.attention.kv_lora_rank') else
+                          kv.get(f'{arch}.expert_feed_forward_length', kv[f'{arch}.feed_forward_length']),
                         n_heads=n_heads, n_kv_heads=n_kv_heads, norm_eps=kv[f'{arch}.attention.layer_norm_rms_epsilon'],
                         vocab_size=len(kv['tokenizer.ggml.tokens']),
                         head_dim=kv.get(f'{arch}.attention.key_length', kv[f'{arch}.embedding_length'] // n_heads),
                         rope_theta=kv[f'{arch}.rope.freq_base'], max_context=max_context,
                         qk_norm=int(state_dict['blk.0.attn_q_norm.weight'].shape[0]) if 'blk.0.attn_q_norm.weight' in state_dict else 0,
-                        num_experts=kv.get(f'{arch}.expert_count', 0), num_experts_per_tok=kv.get(f'{arch}.expert_used_count', 0))
+                        num_experts=kv.get(f'{arch}.expert_count', 0), num_experts_per_tok=kv.get(f'{arch}.expert_used_count', 0),
+                        leading_dense_blocks=kv.get(f'{arch}.leading_dense_block_count', 0), 
+                        kv_lora_rank=kv.get(f'{arch}.attention.kv_lora_rank', 0), q_lora_rank=kv.get(f'{arch}.attention.q_lora_rank', 0),
+                        qk_nope_head_dim=(klm-kv.get(f'{arch}.rope.dimension_count', 0) if
+                                          (klm:=kv.get(f'{arch}.attention.key_length_mla', kv.get(f'{arch}.attention.key_length', 0))) > 0 else 0),
+                        qk_rope_head_dim=kv.get(f'{arch}.rope.dimension_count', 0),
+                        v_head_dim=kv.get(f'{arch}.attention.value_length_mla', kv.get(f'{arch}.attention.value_length', 0)),
+                        n_shared_experts=kv.get(f'{arch}.expert_shared_count', 0), moe_hidden_dim=kv.get(f'{arch}.expert_feed_forward_length', 0),
+                        expert_weights_norm=kv.get(f'{arch}.expert_weights_norm', False),
+                        expert_weights_scale=kv.get(f'{arch}.expert_weights_scale', 1.0))
     nn.state.load_state_dict(model, state_dict, verbose=False, consume=True, realize=False)  # NOTE: rope_freqs.weight (32,) is unused
     # NOTE: without this contiguous, it unpacks the weights from the model every time. we shouldn't need this, but for now it's faster
     for s in (params:=nn.state.get_parameters(model)): s.replace(s.contiguous())
@@ -235,6 +428,7 @@ models = {
   "qwen3:8b": "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf",
   "qwen3:30b-a3b": "https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf",
   "olmoe": "https://huggingface.co/allenai/OLMoE-1B-7B-0924-Instruct-GGUF/resolve/main/olmoe-1b-7b-0924-instruct-q4_k_m.gguf",
+  "glm-4.7-flash:30B": "https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF/resolve/main/GLM-4.7-Flash-MXFP4_MOE.gguf",
 }
 
 # *** simple OpenAI compatible server on 11434 to match ollama ***
@@ -286,7 +480,7 @@ class Handler(HTTPRequestHandler):
     st = time.perf_counter()
     for next_id in model.generate(ids):
       if len(out) == 0: stderr_log(f"prefill:{len(ids)/((pt:=time.perf_counter())-st):4.0f} tok/s  {colored('--', 'BLACK')}  ")
-      if next_id == eos_id: break
+      if next_id in stop_tokens: break
       out.append(next_id)
       yield {"choices": [{"index":0, "delta":{"content":tok.decode([next_id])}, "finish_reason":None}], **tmpl}
     yield {"choices": [{"index":0, "delta":{},"finish_reason":"stop"}], **tmpl}
@@ -301,6 +495,7 @@ class Handler(HTTPRequestHandler):
     if self.path == "/v1/chat/completions":
       # extract tokens
       ids: list[int] = [bos_id] if bos_id is not None else []
+      if tok.preset == 'glm4': ids += tok.encode("<sop>")
       for msg in body["messages"]:
         ids += tok.role(msg["role"])
         # content can be a str or a list
@@ -313,6 +508,7 @@ class Handler(HTTPRequestHandler):
         else: raise RuntimeError(f"unknown content type: {type(content)}")
         ids += tok.end_turn(eos_id)
       ids += tok.role("assistant")
+      if tok.preset == 'glm4': ids += tok.encode("<think>\n")
 
       # reply
       chunks = self.run_model(ids, body["model"], not body.get("stream") or body.get("stream_options",{}).get("include_usage", False))
@@ -350,18 +546,21 @@ if __name__ == "__main__":
   tok = SimpleTokenizer.from_gguf_kv(kv)
   bos_id: int|None = kv.get('tokenizer.ggml.bos_token_id') if kv.get('tokenizer.ggml.add_bos_token', True) else None
   eos_id: int = kv['tokenizer.ggml.eos_token_id']
+  stop_tokens = {eos_id} | ({tok.encode("<|user|>")[0]} if tok.preset == 'glm4' else set())
 
   # start server
   if args.serve: TCPServerWithReuse(('', args.serve), Handler).serve_forever()
 
   ids: list[int] = [bos_id] if bos_id is not None else []
+  if tok.preset == 'glm4': ids += tok.encode("<sop>")
   while 1:
     start_pos = max(len(ids) - 1, 0)
     try:
       ids += tok.role("user") + tok.encode(input('>>> ')) + tok.end_turn(eos_id) + tok.role("assistant")
+      if tok.preset == 'glm4': ids += tok.encode("<think>\n")
     except EOFError:
       break
     for next_id in model.generate(ids, start_pos):
-      sys.stdout.write(tok.decode([next_id]) if next_id != eos_id else "\n\n")
+      sys.stdout.write(tok.decode([next_id]) if next_id not in stop_tokens else "\n\n")
       sys.stdout.flush()
-      if next_id == eos_id: break
+      if next_id in stop_tokens: break

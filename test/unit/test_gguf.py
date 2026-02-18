@@ -68,7 +68,8 @@ class TestGGUF(unittest.TestCase):
       sign = -1.0 if (code & 0b1000) else 1.0
       exp = (code >> 1) & 0b11
       mant = code & 0b1
-      val = (1.0 + 0.5 * mant) * np.exp2(exp - 1) if exp else 0.5 * mant
+      # GGML MXFP4 uses doubled e2m1 code values.
+      val = 2.0 * ((1.0 + 0.5 * mant) * np.exp2(exp - 1) if exp else 0.5 * mant)
       scale = np.exp2(E - 128) if E >= 2 else np.exp2(-127 if E == 1 else -128)
       return sign * val * scale
 
@@ -83,6 +84,36 @@ class TestGGUF(unittest.TestCase):
     out = ggml_data_to_tensor(tensor, len(expected), MXFP4)
     # TODO: should this be exact equal? somehow failed on CI
     np.testing.assert_allclose(out.numpy(), expected, atol=0.0, rtol=1e-6)
+
+  def test_dequantization_mxfp4_edge_exponents(self):
+    MXFP4 = 39
+
+    # one block: E byte + 16 packed nibbles (32 values)
+    # choose codes that are all +2.0 value (exp=1,mant=0,sign=0 => 0b0010 = 2), GGML doubled mapping
+    codes = np.full((32,), 2, dtype=np.uint8)
+    packed = np.array([(lo & 0xF) | ((hi & 0xF) << 4) for lo, hi in zip(codes[:16], codes[16:])], dtype=np.uint8)
+    for E, scale in [(0, 2.0**-128), (1, 2.0**-127), (2, 2.0**-126), (128, 1.0), (130, 4.0)]:
+      blk = np.concatenate([np.array([E], dtype=np.uint8), packed])
+      out = ggml_data_to_tensor(Tensor(blk), 32, MXFP4).numpy()
+      np.testing.assert_allclose(out, np.full((32,), 2.0*scale, dtype=np.float32), atol=0.0, rtol=1e-6)
+
+  def test_dequantization_mxfp4_nibble_layout(self):
+    MXFP4 = 39
+    # codes 0..31 mod 16 laid out as low-half then high-half as GGML expects.
+    codes = (np.arange(32, dtype=np.uint8) % 16).astype(np.uint8)
+    packed = np.array([(lo & 0xF) | ((hi & 0xF) << 4) for lo, hi in zip(codes[:16], codes[16:])], dtype=np.uint8)
+    blk = np.concatenate([np.array([128], dtype=np.uint8), packed])  # scale=1
+    out = ggml_data_to_tensor(Tensor(blk), 32, MXFP4).numpy()
+
+    # decode table equivalent to ggml kvalues_mxfp4/2 mapping in current tinygrad logic
+    ref = []
+    for c in codes:
+      sign = -1.0 if (c & 0b1000) else 1.0
+      exp = (c >> 1) & 0b11
+      mant = c & 0b1
+      val = 2.0 * ((1.0 + 0.5 * mant) * np.exp2(exp - 1) if exp else 0.5 * mant)
+      ref.append(sign * val)
+    np.testing.assert_allclose(out, np.array(ref, dtype=np.float32), atol=0.0, rtol=1e-6)
 
   def test_expected_failure_unknown_type(self):
     with self.assertRaises(ValueError):
