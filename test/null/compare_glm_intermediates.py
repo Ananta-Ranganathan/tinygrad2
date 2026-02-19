@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-import argparse, ast, math, os, re, sys
+import argparse, ast, os, re, sys
 from dataclasses import dataclass
 import numpy as np
 
@@ -220,7 +220,10 @@ def main():
     ok = mm["max_abs"] <= tol
     if not ok: bad.append((n, mm))
     if shown < args.max_report:
-      print(f"{n}: shape={la.shape} max_abs={mm['max_abs']:.6g} mean_abs={mm['mean_abs']:.6g} rmse={mm['rmse']:.6g} cos={mm['cosine']:.6g} {'OK' if ok else 'BAD'}")
+      print(
+        f"{n}: shape={la.shape} max_abs={mm['max_abs']:.6g} mean_abs={mm['mean_abs']:.6g} "
+        f"rmse={mm['rmse']:.6g} cos={mm['cosine']:.6g} {'OK' if ok else 'BAD'}"
+      )
       shown += 1
 
   if bad:

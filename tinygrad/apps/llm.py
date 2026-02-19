@@ -84,7 +84,7 @@ class TensorDumper:
   @staticmethod
   def _sanitize(name:str) -> str: return re.sub(r"[^0-9A-Za-z_.-]", "_", name)
 
-  def begin(self, phase:str, start_pos:int|UOp, tokens_shape:tuple[int, ...]):
+  def begin(self, phase:str, start_pos:int|UOp, tokens_shape:tuple[int|UOp, ...]):
     if not self.enabled: return
     self.call_id += 1
     self.dumped = 0
@@ -132,7 +132,7 @@ def apply_rope(x:Tensor, freqs_cis:Tensor, interleaved:bool=False) -> Tensor:
 class MLATransformerBlock:
   def __init__(self, dim:int, hidden_dim:int, n_heads:int, norm_eps:float, max_context:int, rope_theta:float,
                q_lora_rank:int, kv_lora_rank:int, qk_nope_head_dim:int, qk_rope_head_dim:int, v_head_dim:int,
-               num_experts:int=0, num_experts_per_tok:int=0, 
+               num_experts:int=0, num_experts_per_tok:int=0,
                n_shared_experts:int=0, moe_hidden_dim:int=0, expert_weights_norm:bool=False, expert_weights_scale:float=1.0):
     self.n_heads = n_heads
     self.qk_nope_head_dim, self.qk_rope_head_dim = qk_nope_head_dim, qk_rope_head_dim
@@ -323,7 +323,7 @@ class TransformerBlock:
 class Transformer:
   def __init__(self, *, num_blocks, dim, hidden_dim, n_heads, n_kv_heads, norm_eps, vocab_size, head_dim:int, rope_theta:float,
                max_context:int=0, qk_norm:int=0, num_experts:int=0, num_experts_per_tok:int=0,
-               leading_dense_blocks:int=0, 
+               leading_dense_blocks:int=0,
                kv_lora_rank:int=0, q_lora_rank:int=0, qk_nope_head_dim:int=0, qk_rope_head_dim:int=0, v_head_dim:int=0,
                n_shared_experts:int=0, moe_hidden_dim:int=0, expert_weights_norm:bool=False, expert_weights_scale:float=1.0):
     self.blk: list[MLATransformerBlock]|list[TransformerBlock]
@@ -365,7 +365,7 @@ class Transformer:
   @staticmethod
   def from_gguf(gguf:Tensor, max_context:int|None=None, realize=True) -> tuple[Transformer, dict]:
     # TODO: remove the need for copy to default device
-    kv, state_dict = nn.state.gguf_load(gguf.to(None)) 
+    kv, state_dict = nn.state.gguf_load(gguf.to(None))
 
     # all state items should be float16, not float32
     state_dict = {k:v.cast('float16') if getenv("HALF", 1) else v for k,v in state_dict.items()}
@@ -392,7 +392,7 @@ class Transformer:
                         rope_theta=kv[f'{arch}.rope.freq_base'], max_context=max_context,
                         qk_norm=int(state_dict['blk.0.attn_q_norm.weight'].shape[0]) if 'blk.0.attn_q_norm.weight' in state_dict else 0,
                         num_experts=kv.get(f'{arch}.expert_count', 0), num_experts_per_tok=kv.get(f'{arch}.expert_used_count', 0),
-                        leading_dense_blocks=kv.get(f'{arch}.leading_dense_block_count', 0), 
+                        leading_dense_blocks=kv.get(f'{arch}.leading_dense_block_count', 0),
                         kv_lora_rank=kv.get(f'{arch}.attention.kv_lora_rank', 0), q_lora_rank=kv.get(f'{arch}.attention.q_lora_rank', 0),
                         qk_nope_head_dim=(klm-kv.get(f'{arch}.rope.dimension_count', 0) if
                                           (klm:=kv.get(f'{arch}.attention.key_length_mla', kv.get(f'{arch}.attention.key_length', 0))) > 0 else 0),
@@ -494,8 +494,7 @@ class Handler(HTTPRequestHandler):
     if DEBUG >= 1: print(json.dumps(body, indent=2))
     if self.path == "/v1/chat/completions":
       # extract tokens
-      ids: list[int] = [bos_id] if bos_id is not None else []
-      if tok.preset == 'glm4': ids += tok.encode("<sop>")
+      ids: list[int] = ([bos_id] if bos_id is not None else []) + (tok.encode("<sop>") if tok.preset == 'glm4' else [])
       for msg in body["messages"]:
         ids += tok.role(msg["role"])
         # content can be a str or a list
@@ -507,8 +506,7 @@ class Handler(HTTPRequestHandler):
             else: raise RuntimeError(f"unhandled type: {c['type']}")
         else: raise RuntimeError(f"unknown content type: {type(content)}")
         ids += tok.end_turn(eos_id)
-      ids += tok.role("assistant")
-      if tok.preset == 'glm4': ids += tok.encode("<think>\n")
+      ids += tok.role("assistant") + (tok.encode("<think>\n") if tok.preset == 'glm4' else [])
 
       # reply
       chunks = self.run_model(ids, body["model"], not body.get("stream") or body.get("stream_options",{}).get("include_usage", False))
@@ -551,13 +549,17 @@ if __name__ == "__main__":
   # start server
   if args.serve: TCPServerWithReuse(('', args.serve), Handler).serve_forever()
 
-  ids: list[int] = [bos_id] if bos_id is not None else []
-  if tok.preset == 'glm4': ids += tok.encode("<sop>")
+  ids: list[int] = ([bos_id] if bos_id is not None else []) + (tok.encode("<sop>") if tok.preset == 'glm4' else [])
   while 1:
     start_pos = max(len(ids) - 1, 0)
     try:
-      ids += tok.role("user") + tok.encode(input('>>> ')) + tok.end_turn(eos_id) + tok.role("assistant")
-      if tok.preset == 'glm4': ids += tok.encode("<think>\n")
+      ids += (
+        tok.role("user")
+        + tok.encode(input('>>> '))
+        + tok.end_turn(eos_id)
+        + tok.role("assistant")
+        + (tok.encode("<think>\n") if tok.preset == 'glm4' else [])
+      )
     except EOFError:
       break
     for next_id in model.generate(ids, start_pos):

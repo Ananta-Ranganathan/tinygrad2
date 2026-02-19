@@ -78,8 +78,10 @@ class TestGLMDecodeDrift(unittest.TestCase):
     for i in range(steps):
       nc = _next_id_cached(model, ids_cached, is_first=(i == 0))
       np = _next_id_prefill(model, ids_prefill)
-      out_cached.append(nc); ids_cached.append(nc)
-      out_prefill.append(np); ids_prefill.append(np)
+      out_cached.append(nc)
+      ids_cached.append(nc)
+      out_prefill.append(np)
+      ids_prefill.append(np)
 
     print("glm_decode_drift.prompt_ids", prompt_ids)
     print("glm_decode_drift.cached_ids", out_cached)

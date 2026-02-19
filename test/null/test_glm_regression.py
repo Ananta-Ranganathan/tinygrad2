@@ -34,7 +34,7 @@ class TestGLMRegression(unittest.TestCase):
 
   def test_hi_prompt_not_two_token_loop(self):
     # Live regression for observed collapse; run both think-enabled and think-disabled scaffolds.
-    from tinygrad.apps.llm import Transformer, SimpleTokenizer, build_chat_prompt_ids, models
+    from tinygrad.apps.llm import Transformer, SimpleTokenizer, models
 
     model_name = os.getenv("GLM_MODEL_NAME", "g")
     gguf_src = os.getenv("GLM_GGUF_PATH", models[model_name])

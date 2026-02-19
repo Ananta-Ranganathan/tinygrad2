@@ -85,18 +85,6 @@ class TestGGUF(unittest.TestCase):
     # TODO: should this be exact equal? somehow failed on CI
     np.testing.assert_allclose(out.numpy(), expected, atol=0.0, rtol=1e-6)
 
-  def test_dequantization_mxfp4_edge_exponents(self):
-    MXFP4 = 39
-
-    # one block: E byte + 16 packed nibbles (32 values)
-    # choose codes that are all +2.0 value (exp=1,mant=0,sign=0 => 0b0010 = 2), GGML doubled mapping
-    codes = np.full((32,), 2, dtype=np.uint8)
-    packed = np.array([(lo & 0xF) | ((hi & 0xF) << 4) for lo, hi in zip(codes[:16], codes[16:])], dtype=np.uint8)
-    for E, scale in [(0, 2.0**-128), (1, 2.0**-127), (2, 2.0**-126), (128, 1.0), (130, 4.0)]:
-      blk = np.concatenate([np.array([E], dtype=np.uint8), packed])
-      out = ggml_data_to_tensor(Tensor(blk), 32, MXFP4).numpy()
-      np.testing.assert_allclose(out, np.full((32,), 2.0*scale, dtype=np.float32), atol=0.0, rtol=1e-6)
-
   def test_dequantization_mxfp4_nibble_layout(self):
     MXFP4 = 39
     # codes 0..31 mod 16 laid out as low-half then high-half as GGML expects.

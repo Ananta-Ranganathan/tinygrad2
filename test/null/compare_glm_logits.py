@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-import argparse, pathlib, math
+import argparse, pathlib
 import numpy as np
 
 from tinygrad import Tensor
